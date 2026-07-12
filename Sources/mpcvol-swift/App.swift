@@ -71,27 +71,9 @@ struct MPCVolumeApp: AsyncParsableCommand {
             terminal.disableRawMode()
         }
 
-        var previousLineCount = 0
-
-        // レンダリング用クロージャ
-        let render = { (m: MPCVolumeModel) in
-            var output = ""
-            // 2行出力のうち「1行分だけ上に上がる」元のロジックを継承
-            if previousLineCount > 0 {
-                output +=
-                    TerminalController.ANSI.moveUp(previousLineCount - 1)
-                    + TerminalController.ANSI.clearLine
-            }
-
-            let uiLines = m.renderLines()
-            previousLineCount = uiLines.count
-            output += uiLines.joined(separator: "\n")
-
-            terminal.writeRaw(output)
-        }
-
-        // 初回描画
-        render(model)
+        // rendererを初期化して最初の描画を行う
+        var renderer = Renderer(terminal: terminal)
+        renderer.render(model)
 
         // メインループ
         MAIN_LOOP: while true {
@@ -114,7 +96,7 @@ struct MPCVolumeApp: AsyncParsableCommand {
                 .left: -1,
             ][keyInput] {
                 model.updateVolume(diff: diff)
-                render(model)
+                renderer.render(model)
             }
         }
     }
