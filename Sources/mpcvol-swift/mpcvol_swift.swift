@@ -1,31 +1,49 @@
 import ArgumentParser
 import Foundation
+import _Concurrency
+
+let version = "1.0.0"
 
 // ==========================================
-// 1. データモデル：mpc から情報を取り出す
+// 1. MPC コマンド制御（低レイヤー処理の隠蔽）
 // ==========================================
-struct MPCVolumeModel {
-    var volume: Int = 0
-    var mpcLines: [String] = []
-
-    static func fetchCurrentState() -> MPCVolumeModel {
+struct MPC {
+    /// 外部プロセス(mpc)を実行して、出力を文字列で受け取る
+    static func run(arguments: [String], silent: Bool = false) -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["mpc"]
+        process.arguments = ["mpc"] + arguments
+
         let pipe = Pipe()
         process.standardOutput = pipe
+        // チラつき・ゴミ防止のミュート処理
+        process.standardError = silent ? Pipe() : FileHandle.standardError
+
         try? process.run()
         process.waitUntilExit()
 
+        if silent { return "" }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        guard let output = String(data: data, encoding: .utf8) else { return MPCVolumeModel() }
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+}
 
-        let cleanedLines = output.components(separatedBy: "\n")
+// ==========================================
+// 2. データモデル
+// ==========================================
+struct MPCVolumeModel {
+    private(set) var volume: Int = 0
+    private(set) var mpcLines: [String] = []
+
+    /// 現在の mpc の状態を完全に同期する
+    static func fetchCurrentState() -> MPCVolumeModel {
+        let output = MPC.run(arguments: [])
+        let lines = output.components(separatedBy: "\n")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
 
         var volNum = 0
-        for line in cleanedLines {
+        for line in lines {
             if let prefixRange = line.range(of: "volume:") {
                 let searchRange = prefixRange.upperBound..<line.endIndex
                 if let suffixRange = line.range(of: "%", range: searchRange) {
@@ -35,61 +53,53 @@ struct MPCVolumeModel {
                 }
             }
         }
-
-        return MPCVolumeModel(volume: volNum, mpcLines: cleanedLines)
+        return MPCVolumeModel(volume: volNum, mpcLines: lines)
     }
 
+    /// 音量を更新し、モデル内部の最新ステータスを再取得する
     mutating func updateVolume(diff: Int) {
         let nextVol = max(0, min(self.volume + diff, 100))
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["mpc", "volume", "\(nextVol)"]
-
-        // 💡 mpcの出力を完全にミュート（チラつき・ゴミの完全防止）
-        let silentPipe = Pipe()
-        process.standardOutput = silentPipe
-        process.standardError = silentPipe
-
-        try? process.run()
-        process.waitUntilExit()
-
+        _ = MPC.run(arguments: ["volume", "\(nextVol)"], silent: true)
         self = Self.fetchCurrentState()
     }
 
-    func view() -> [String] {
-        var lines: [String] = []
-
+    /// TUI描画用のバッファ行配列を出力
+    func renderLines() -> [String] {
         let barWidth = 30
         let filled = max(0, min(self.volume * barWidth / 100, barWidth))
         let bar =
             String(repeating: "■", count: filled) + String(repeating: " ", count: barWidth - filled)
 
-        // 💡 1行目：バージョン
-        lines.append("mpcvol-swift v1.0.0")
-        // 💡 2行目：現在のボリュームとコンパクトなバー
-        lines.append("[\(bar)]  \(self.volume)%")
-
-        return lines
+        return [
+            "mpcvol-swift v\(version)",
+            "[\(bar)]  \(self.volume)%",
+        ]
     }
 }
 
 // ==========================================
-// 2. Linux 用の非ブロッキング・キー入力制御
+// 3. Linux 用 端末制御（Raw Mode / 画面制御）
 // ==========================================
-struct RawModeTracker {
-    var originalTermios = termios()
+struct TerminalController {
+    private var originalTermios = termios()
+
+    /// ANSI エスケープシーケンスの定義
+    enum ANSI {
+        static let hideCursor = "\u{1B}[?25l"
+        static let showCursor = "\u{1B}[?25h"
+        static let clearLine = "\u{1B}[J"
+        static func moveUp(_ lines: Int) -> String {
+            return "\r\u{1B}[\(lines)A"
+        }
+    }
 
     mutating func enableRawMode() {
-        // 標準入力(0)の現在の端末属性を取得
         tcgetattr(0, &originalTermios)
-
         var raw = originalTermios
-        // ICANON (行バッファリング) と ECHO (入力のエコーバック) をオフにする
+        // 行バッファ(ICANON)とエコーバック(ECHO)を解除
         raw.c_lflag &= ~tcflag_t(ICANON | ECHO)
-        // 最小入力バイト数を0、タイムアウトを0.5秒（500ms）に設定（非ブロック読み込み）
-        raw.c_cc.16 = 0  // VMIN
-        raw.c_cc.17 = 5  // VTIME
-
+        raw.c_cc.16 = 0  // VMIN: 即時復帰
+        raw.c_cc.17 = 5  // VTIME: 500ms タイムアウト
         tcsetattr(0, TCSAFLUSH, &raw)
     }
 
@@ -97,29 +107,63 @@ struct RawModeTracker {
         var term = originalTermios
         tcsetattr(0, TCSAFLUSH, &term)
     }
+
+    func writeRaw(_ text: String) {
+        write(1, text, text.utf8.count)
+        try? FileHandle.standardOutput.synchronize()
+    }
 }
 
 // ==========================================
-// 3. メインアプリケーション
+// 4. キー入力のパース
+// ==========================================
+enum KeyInput {
+    case up, down, right, left
+    case quit
+    case unknown
+
+    static func parse(buffer: [UInt8], count: Int) -> KeyInput {
+        guard count > 0 else { return .unknown }
+
+        // 矢印キー（マルチバイト・エスケープシーケンス）
+        if count >= 3 && buffer[0] == 27 && buffer[1] == 91 {
+            switch buffer[2] {
+            case 65: return .up
+            case 66: return .down
+            case 67: return .right
+            case 68: return .left
+            default: return .unknown
+            }
+        }
+
+        // 単一文字 (Ctrl+C: 3, Esc: 27, 'q': 113)
+        let ch = buffer[0]
+        if ch == 3 || ch == 27 || ch == 113 {
+            return .quit
+        }
+
+        return .unknown
+    }
+}
+
+// ==========================================
+// 5. メインアプリケーション
 // ==========================================
 @main
 struct MPCVolumeApp: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "mpcvol",
-        abstract: "mpc volume controller with inline TUI"
+        abstract: "mpc volume controller with inline TUI",
+        version: version
     )
 
     @Argument(help: "音量の変更値 (例: +5, -5, 50)")
     var volumeChange: String?
 
     mutating func run() async throws {
+        // --- 1. 引数が指定された場合のダイレクト実行 ---
         if let change = volumeChange {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-            process.arguments = ["mpc", "volume", change]
-            try? process.run()
-            process.waitUntilExit()
-
+            _ = MPC.run(arguments: ["volume", change])
             let model = MPCVolumeModel.fetchCurrentState()
             if let volLine = model.mpcLines.first(where: { $0.hasPrefix("volume:") }) {
                 print(volLine)
@@ -127,46 +171,43 @@ struct MPCVolumeApp: AsyncParsableCommand {
             return
         }
 
-        // --- インラインTUIモード ---
+        // --- 2. インライン TUI モード ---
         var model = MPCVolumeModel.fetchCurrentState()
-        var tracker = RawModeTracker()
-        tracker.enableRawMode()
+        var terminal = TerminalController()
 
-        // 💡 起動時にカーソルを非表示にする
-        print("\u{1B}[?25l", terminator: "")
-        try? FileHandle.standardOutput.synchronize()
+        terminal.enableRawMode()
+        terminal.writeRaw(TerminalController.ANSI.hideCursor)
 
+        // 終了時のお片付けを確実に保証
         defer {
-            // 改行（\n）を1ついれてプロンプトの被りを防ぎ、カーソルを表示に戻して、ローモードを解除
-            let exitCmd = "\n\u{1B}[?25h"
-            write(1, exitCmd, exitCmd.utf8.count)
-            try? FileHandle.standardOutput.synchronize()
-
-            tracker.disableRawMode()
+            let cleanupCmd = "\n" + TerminalController.ANSI.showCursor
+            terminal.writeRaw(cleanupCmd)
+            terminal.disableRawMode()
         }
 
-        var lineCount = 0
+        var previousLineCount = 0
 
-        // 描画ロジック
+        // レンダリング用クロージャ
         let render = { (m: MPCVolumeModel) in
-            // 💡 lineCount（2行）ではなく、1行減らして「1行だけ上に上がる」ように変更
-            if lineCount > 0 {
-                let resetCmd = "\r\u{1B}[\(lineCount - 1)A\u{1B}[J"
-                write(1, resetCmd, resetCmd.utf8.count)
+            var output = ""
+            // 2行出力のうち「1行分だけ上に上がる」元のロジックを継承
+            if previousLineCount > 0 {
+                output +=
+                    TerminalController.ANSI.moveUp(previousLineCount - 1)
+                    + TerminalController.ANSI.clearLine
             }
 
-            let uiLines = m.view()
-            lineCount = uiLines.count
+            let uiLines = m.renderLines()
+            previousLineCount = uiLines.count
+            output += uiLines.joined(separator: "\n")
 
-            // 全行を改行コード（\n）で結合して生出力（末尾改行なし）
-            let fullOutput = uiLines.joined(separator: "\n")
-            write(1, fullOutput, fullOutput.utf8.count)
-
-            try? FileHandle.standardOutput.synchronize()
+            terminal.writeRaw(output)
         }
 
+        // 初回描画
         render(model)
 
+        // メインループ
         var shouldQuit = false
         while !shouldQuit {
             var buffer = [UInt8](repeating: 0, count: 8)
@@ -179,30 +220,24 @@ struct MPCVolumeApp: AsyncParsableCommand {
 
             var hasChanged = false
 
-            // 矢印キーなどのマルチバイト・エスケープシーケンスの解析
-            if readCount >= 3 && buffer[0] == 27 && buffer[1] == 91 {
-                switch buffer[2] {
-                case 65:  // 上矢印 [A
-                    model.updateVolume(diff: 5)
-                    hasChanged = true
-                case 66:  // 下矢印 [B
-                    model.updateVolume(diff: -5)
-                    hasChanged = true
-                case 67:  // 右矢印 [C
-                    model.updateVolume(diff: 1)
-                    hasChanged = true
-                case 68:  // 左矢印 [D
-                    model.updateVolume(diff: -1)
-                    hasChanged = true
-                default:
-                    break
-                }
-            } else {
-                // 単一キー（q や Ctrl+C）
-                let ch = buffer[0]
-                if ch == 3 || ch == 27 || ch == 113 {  // Ctrl+C, Esc, 'q'
-                    shouldQuit = true
-                }
+            // 💡 綺麗に構造化された Enum で分岐処理
+            switch KeyInput.parse(buffer: buffer, count: readCount) {
+            case .up:
+                model.updateVolume(diff: 5)
+                hasChanged = true
+            case .down:
+                model.updateVolume(diff: -5)
+                hasChanged = true
+            case .right:
+                model.updateVolume(diff: 1)
+                hasChanged = true
+            case .left:
+                model.updateVolume(diff: -1)
+                hasChanged = true
+            case .quit:
+                shouldQuit = true
+            case .unknown:
+                break
             }
 
             if hasChanged {
