@@ -17,20 +17,16 @@ enum KeyInput {
 
         // 矢印キー（マルチバイト・エスケープシーケンス）
         if count >= 3 && buffer[0] == 27 && buffer[1] == 91 {
-            switch buffer[2] {
-            case 65: return .up
-            case 66: return .down
-            case 67: return .right
-            case 68: return .left
-            default: return .unknown
-            }
+            return [
+                65: .up,
+                66: .down,
+                67: .right,
+                68: .left,
+            ][buffer[2]] ?? .unknown
         }
 
         // 単一文字 (Ctrl+C: 3, Esc: 27, 'q': 113)
-        let ch = buffer[0]
-        if ch == 3 || ch == 27 || ch == 113 {
-            return .quit
-        }
+        if [3, 27, 113].contains(buffer[0]) { return .quit }
 
         return .unknown
     }
@@ -98,8 +94,7 @@ struct MPCVolumeApp: AsyncParsableCommand {
         render(model)
 
         // メインループ
-        var shouldQuit = false
-        while !shouldQuit {
+        MAIN_LOOP: while true {
             var buffer = [UInt8](repeating: 0, count: 8)
             let readCount = read(0, &buffer, buffer.count)
 
@@ -108,29 +103,17 @@ struct MPCVolumeApp: AsyncParsableCommand {
                 continue
             }
 
-            var hasChanged = false
-
-            // 💡 綺麗に構造化された Enum で分岐処理
-            switch KeyInput.parse(buffer: buffer, count: readCount) {
-            case .up:
-                model.updateVolume(diff: 5)
-                hasChanged = true
-            case .down:
-                model.updateVolume(diff: -5)
-                hasChanged = true
-            case .right:
-                model.updateVolume(diff: 1)
-                hasChanged = true
-            case .left:
-                model.updateVolume(diff: -1)
-                hasChanged = true
-            case .quit:
-                shouldQuit = true
-            case .unknown:
-                break
-            }
-
-            if hasChanged {
+            // キー入力で分岐処理
+            let keyInput = KeyInput.parse(buffer: buffer, count: readCount)
+            if keyInput == .quit {
+                break MAIN_LOOP
+            } else if let diff = [
+                .up: 5,
+                .down: -5,
+                .right: 1,
+                .left: -1,
+            ][keyInput] {
+                model.updateVolume(diff: diff)
                 render(model)
             }
         }
