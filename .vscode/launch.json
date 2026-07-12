@@ -19,6 +19,26 @@
             "target": "mpcvol-swift",
             "configuration": "release",
             "preLaunchTask": "swift: Build Release mpcvol-swift"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:mpcvol-swift}",
+            "name": "Debug mpcvol",
+            "target": "mpcvol",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug mpcvol"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:mpcvol-swift}",
+            "name": "Release mpcvol",
+            "target": "mpcvol",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release mpcvol"
         }
     ]
 }

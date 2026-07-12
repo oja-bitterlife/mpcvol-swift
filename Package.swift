@@ -12,14 +12,14 @@ let package = Package(
         // Targets are the basic building blocks of a package, defining a module or a test suite.
         // Targets can depend on other targets in this package and products from dependencies.
         .executableTarget(
-            name: "mpcvol-swift",
+            name: "mpcvol",
             dependencies: [
                 .product(name: "ArgumentParser", package: "swift-argument-parser")
             ]
         ),
         .testTarget(
-            name: "mpcvol-swiftTests",
-            dependencies: ["mpcvol-swift"]
+            name: "mpcvolTests",
+            dependencies: ["mpcvol"]
         ),
     ],
     swiftLanguageModes: [.v6]

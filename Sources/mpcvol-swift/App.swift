@@ -43,7 +43,7 @@ struct MPCVolumeApp: AsyncParsableCommand {
         version: version
     )
 
-    @Argument(help: "音量の変更値 (例: +5, -5, 50)")
+    @Argument(help: "音量の変更値 (例: +5, -- -5, 50)")
     var volumeChange: String?
 
     mutating func run() async throws {
